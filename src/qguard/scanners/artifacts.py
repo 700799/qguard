@@ -46,9 +46,11 @@ except Exception:  # pragma: no cover - future cryptography without DSA
 ARTIFACT_EXTS = {
     ".pem", ".crt", ".cer", ".der", ".key", ".pub", ".csr", ".p7b", ".p7c", ".p7s", ".asc",
     ".gpg", ".pgp", ".sig", ".minisig", ".sigstore", ".jar", ".apk", ".aar", ".war", ".ear",
-    ".exe", ".dll", ".sys", ".efi",
+    ".exe", ".dll", ".sys", ".efi", ".rpm", ".deb", ".udeb", ".pdf", ".dsc", ".changes",
+    ".attestation", ".provenance", ".qsig",
 }
-ARTIFACT_NAMES = {"authorized_keys", "known_hosts", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
+ARTIFACT_NAMES = {"authorized_keys", "known_hosts", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+                  "inrelease", "release.gpg"}
 MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 
 # NIST IR 8547: quantum-vulnerable public-key algorithms are deprecated after
@@ -369,7 +371,12 @@ def _pgp_packets(data: bytes) -> Iterator[tuple[int, bytes]]:
 
 
 def _dearmor(text: bytes) -> Optional[bytes]:
-    m = re.search(rb"-----BEGIN PGP [A-Z ]+-----\r?\n(.*?)-----END PGP", text, re.S)
+    # A clearsigned document (InRelease, .dsc, .changes) carries its signature
+    # in a SIGNATURE block after the text; that block is what we want.
+    m = re.search(rb"-----BEGIN PGP SIGNATURE-----\r?\n(.*?)-----END PGP", text, re.S) \
+        if b"-----BEGIN PGP SIGNED MESSAGE-----" in text else None
+    m = m or re.search(rb"-----BEGIN PGP (?!SIGNED MESSAGE)[A-Z ]+-----\r?\n(.*?)-----END PGP",
+                       text, re.S)
     if not m:
         return None
     block = m.group(1)
@@ -468,8 +475,80 @@ def _pkcs7(der: bytes, target: str, role: str) -> list[Finding]:
     return _signer_certs(list(certs), target, role)
 
 
+# APK Signature Scheme block ids
+_APK_SCHEMES = {0x7109871A: "v2", 0xF05368C0: "v3", 0x1B93AD61: "v3.1"}
+
+
+def _lp(buf: bytes, pos: int) -> tuple[bytes, int]:
+    """A uint32-length-prefixed slice of ``buf`` (APK signing block encoding)."""
+    if pos + 4 > len(buf):
+        raise ValueError("truncated length prefix")
+    (n,) = struct.unpack_from("<I", buf, pos)
+    if n > len(buf) - pos - 4:
+        raise ValueError("length prefix runs past the buffer")
+    return buf[pos + 4:pos + 4 + n], pos + 4 + n
+
+
+def _lp_items(buf: bytes) -> list[bytes]:
+    items, pos = [], 0
+    while pos < len(buf):
+        item, pos = _lp(buf, pos)
+        items.append(item)
+    return items
+
+
+def apk_signing_certificates(data: bytes) -> list[tuple[str, bytes]]:
+    """(scheme, certificate DER) for each signer in an APK Signing Block (v2 / v3)."""
+    eocd = data.rfind(b"PK\x05\x06")
+    if eocd < 0 or eocd + 20 > len(data):
+        return []
+    (cd_offset,) = struct.unpack_from("<I", data, eocd + 16)
+    if cd_offset < 32 or cd_offset > len(data) or data[cd_offset - 16:cd_offset] != b"APK Sig Block 42":
+        return []
+    (size,) = struct.unpack_from("<Q", data, cd_offset - 24)
+    start = cd_offset - size - 8
+    if start < 0 or size < 24:
+        return []
+    pairs = data[start + 8:cd_offset - 24]
+    out: list[tuple[str, bytes]] = []
+    pos = 0
+    try:
+        while pos + 12 <= len(pairs):
+            (length,) = struct.unpack_from("<Q", pairs, pos)
+            if length < 4 or length > len(pairs) - pos - 8:
+                break
+            (block_id,) = struct.unpack_from("<I", pairs, pos + 8)
+            value = pairs[pos + 12:pos + 8 + length]
+            pos += 8 + length
+            scheme = _APK_SCHEMES.get(block_id)
+            if not scheme:
+                continue
+            signers, _ = _lp(value, 0)
+            for signer in _lp_items(signers):
+                signed_data, _ = _lp(signer, 0)
+                _digests, after = _lp(signed_data, 0)
+                certificates, _ = _lp(signed_data, after)
+                certs = _lp_items(certificates)
+                if certs:
+                    out.append((scheme, certs[0]))  # the first certificate is the signer's
+    except (ValueError, struct.error):
+        pass
+    return out
+
+
 def _scan_zip(data: bytes, target: str) -> list[Finding]:
     out: list[Finding] = []
+    seen: set[bytes] = set()
+    for scheme, der in apk_signing_certificates(data):
+        if der in seen:
+            continue
+        seen.add(der)
+        try:
+            cert = x509.load_der_x509_certificate(der)
+        except Exception:
+            continue
+        out.extend(analyze_certificate(cert, target, usage=U.CODE_SIGNING,
+                                       role=f"APK {scheme} signing certificate"))
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             for info in zf.infolist():
@@ -479,6 +558,105 @@ def _scan_zip(data: bytes, target: str) -> list[Finding]:
                                       "JAR/APK signing certificate"))
     except (zipfile.BadZipFile, RuntimeError, OSError):
         pass
+    return out
+
+
+def _relabel(findings: list[Finding], what: str) -> list[Finding]:
+    """Rename generic OpenPGP findings after the container they came from."""
+    for f in findings:
+        f.title = f.title.replace("OpenPGP signature", what)
+        f.message = f.message.replace("OpenPGP signature", what)
+        f.usage = U.CODE_SIGNING
+    return findings
+
+
+def _scan_rpm(data: bytes, target: str) -> list[Finding]:
+    """Header and payload signatures of an RPM package (OpenPGP packets in the signature header)."""
+    if len(data) < 112 or data[96:100] != b"\x8e\xad\xe8\x01":
+        return []
+    count, store_size = struct.unpack_from(">II", data, 104)
+    index, store = 112, 112 + 16 * count
+    if count > 4096 or store + store_size > len(data):
+        return []
+    out: list[Finding] = []
+    for i in range(count):
+        tag, kind, offset, length = struct.unpack_from(">IIII", data, index + 16 * i)
+        # RSAHEADER 268, DSAHEADER 267, PGP 1002, GPG 1005: binary OpenPGP signatures
+        if tag in (267, 268, 1002, 1005) and kind == 7 and offset + length <= store_size:
+            out.extend(scan_openpgp(data[store + offset:store + offset + length], target))
+    unique: dict[str, Finding] = {}
+    for f in _relabel(out, "RPM package signature"):
+        unique.setdefault(f.title, f)
+    return list(unique.values())
+
+
+def ar_members(data: bytes) -> list[tuple[str, bytes]]:
+    """(name, content) of each member of a Unix ``ar`` archive (the .deb container)."""
+    if not data.startswith(b"!<arch>\n"):
+        return []
+    out, pos = [], 8
+    while pos + 60 <= len(data):
+        header = data[pos:pos + 60]
+        if header[58:60] != b"`\n":
+            break
+        try:
+            size = int(header[48:58].decode("ascii").strip())
+        except ValueError:
+            break
+        name = header[:16].decode("ascii", "replace").strip().rstrip("/")
+        start = pos + 60
+        if size < 0 or start + size > len(data):
+            break
+        out.append((name, data[start:start + size]))
+        pos = start + size + (size & 1)
+    return out
+
+
+def _scan_deb(data: bytes, target: str) -> list[Finding]:
+    """Embedded ``_gpgorigin`` / ``_gpgbuilder`` signatures of a .deb (debsigs)."""
+    out: list[Finding] = []
+    for name, content in ar_members(data):
+        if name.startswith("_gpg"):
+            raw = _dearmor(content) if b"-----BEGIN PGP" in content[:200] else content
+            if raw:
+                out.extend(_relabel(scan_openpgp(raw, f"{target}!{name}"),
+                                    "Debian package signature"))
+    return out
+
+
+_PDF_SIG = re.compile(rb"/ByteRange\s*\[[^\]]*\].{0,4096}?/Contents\s*<([0-9A-Fa-f\s]+)>"
+                      rb"|/Contents\s*<([0-9A-Fa-f\s]+)>.{0,4096}?/ByteRange\s*\[", re.S)
+
+
+def _der_length(blob: bytes) -> int:
+    """Total length of the DER element at the start of ``blob`` (0 if malformed)."""
+    if len(blob) < 2 or blob[0] != 0x30:
+        return 0
+    if blob[1] < 0x80:
+        return 2 + blob[1]
+    n = blob[1] & 0x7F
+    if n == 0 or n > 4 or len(blob) < 2 + n:
+        return 0
+    return 2 + n + int.from_bytes(blob[2:2 + n], "big")
+
+
+def _scan_pdf(data: bytes, target: str) -> list[Finding]:
+    """Digital signatures embedded in a PDF (CMS blobs in signature dictionaries)."""
+    out: list[Finding] = []
+    seen: set[str] = set()
+    for m in _PDF_SIG.finditer(data):
+        hexed = re.sub(rb"\s", b"", m.group(1) or m.group(2))
+        try:
+            blob = bytes.fromhex(hexed.decode("ascii"))
+        except ValueError:
+            continue
+        size = _der_length(blob)  # the slot is zero-padded after the CMS structure
+        if not size or size > len(blob):
+            continue
+        for f in _pkcs7(blob[:size], target, "PDF signing certificate"):
+            if f.title not in seen:
+                seen.add(f.title)
+                out.append(f)
     return out
 
 
@@ -507,15 +685,19 @@ def _sigstore(data: bytes, target: str) -> list[Finding]:
     except (ValueError, UnicodeDecodeError):
         return []
     certs: list = []
+    seen_keys: set[str] = set()
 
     def walk(node, key: str = "") -> None:
         if isinstance(node, dict):
             for k, v in node.items():
-                walk(v, k)
+                seen_keys.add(str(k).lower())
+                walk(v, str(k))
         elif isinstance(node, list):
             for v in node:
                 walk(v, key)
-        elif isinstance(node, str) and key.lower() in ("rawbytes", "cert", "certificate", "content"):
+        elif isinstance(node, str) and (
+                key.lower() in ("rawbytes", "cert", "certificate", "content")
+                or key.lower().endswith(("/certificate", "/chain"))):
             for candidate in (node,):
                 try:
                     raw = base64.b64decode(candidate, validate=True)
@@ -529,7 +711,19 @@ def _sigstore(data: bytes, target: str) -> list[Finding]:
                         continue
 
     walk(doc)
-    return _signer_certs(certs, target, "Sigstore signing certificate")
+    cosign = any(k.endswith("cosign/signature") for k in seen_keys)
+    pep740 = {"verification_material", "envelope"} <= seen_keys
+    role = ("Container image signing certificate (cosign)" if cosign
+            else "PyPI attestation certificate" if pep740 else "Sigstore signing certificate")
+    found = _signer_certs(certs, target, role)
+    if cosign and not found:
+        # Key-based cosign signatures carry no certificate; cosign's own keys are ECDSA P-256.
+        found.append(make_finding(
+            "ECDSA", U.CODE_SIGNING, rule_id="QS-COSIGN-KEY", target=target, confidence="low",
+            title="Container image signed with a cosign key (ECDSA P-256 unless a KMS key is used)",
+            detail="The manifest holds a cosign signature without a certificate.",
+            scanner=SCANNER))
+    return found
 
 
 # --------------------------------------------------------------------------- #
@@ -550,7 +744,9 @@ def _scan_pem(data: bytes, target: str) -> list[Finding]:
         block = m.group(0)
         line = _line_of(data, m.start())
         try:
-            if label in ("CERTIFICATE", "TRUSTED CERTIFICATE", "X509 CERTIFICATE"):
+            if label.startswith("QGUARD "):
+                out.extend(_qguard_block(m.group(2), label, target, line))
+            elif label in ("CERTIFICATE", "TRUSTED CERTIFICATE", "X509 CERTIFICATE"):
                 out.extend(analyze_certificate(x509.load_pem_x509_certificate(block), target,
                                                line=line))
             elif label in ("CERTIFICATE REQUEST", "NEW CERTIFICATE REQUEST"):
@@ -571,6 +767,27 @@ def _scan_pem(data: bytes, target: str) -> list[Finding]:
             # Unparseable block: fall back to what the label itself tells us.
             out.extend(_label_only(label, target, line))
     return out
+
+
+def _qguard_block(body: bytes, label: str, target: str, line: int) -> list[Finding]:
+    """Keys and signatures written by qguard itself (see qguard.wrap.keys / filesig)."""
+    from ..algorithms import lookup
+
+    m = re.search(rb"^Algorithm:[ \t]*(.+?)\s*$", body, re.M)
+    if not m:
+        return []
+    name = m.group(1).decode("ascii", "replace")
+    alg = "XWING" if name == "X-Wing" else "COMPOSITE-SIG" if name.startswith("Ed25519+") else None
+    if alg is None:
+        hit = lookup(name) or lookup(name.split("-")[0])
+        alg = hit.id if hit else None
+    if alg is None:
+        return []
+    what = "signature" if "SIGNATURE" in label else label.replace("QGUARD ", "").lower()
+    usage = U.CODE_SIGNING if "SIGNATURE" in label else U.KEY_MATERIAL
+    return [make_finding(alg, usage, rule_id="QS-QGUARD-KEY", target=target, line=line,
+                         title=f"qguard {what}: {name}", detail=f"{name} {what}.",
+                         scanner=SCANNER, metadata={"key_algorithm": name})]
 
 
 def _private_pem(block: bytes, label: str, target: str, line: int) -> list[Finding]:
@@ -604,6 +821,12 @@ def scan_artifact(path: str, data: bytes) -> list[Finding]:
         return _authenticode(data, path)
     if head.startswith(b"PK\x03\x04"):
         return _scan_zip(data, path)
+    if head.startswith(b"\xed\xab\xee\xdb"):
+        return _scan_rpm(data, path)
+    if head.startswith(b"!<arch>\n"):
+        return _scan_deb(data, path)
+    if head.startswith(b"%PDF-"):
+        return _scan_pdf(data, path)
     if b"-----BEGIN PGP " in data[:4096]:
         raw = _dearmor(data)
         return scan_openpgp(raw, path) if raw else []
