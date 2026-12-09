@@ -7,7 +7,7 @@ import os
 import sys
 from typing import Optional, Sequence
 
-from . import __version__
+from . import __version__, cryptocli
 from .algorithms import REGISTRY, lookup
 from .baseline import BaselineError, compare, load_baseline, save_baseline
 from .config import ConfigError, load_config
@@ -98,6 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name", nargs="?")
 
     sub.add_parser("backends", help="show which post-quantum wrapper backends work here")
+    cryptocli.add_parsers(sub)
     return parser
 
 
@@ -188,6 +189,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmd_algs(args.name)
     if args.command == "backends":
         return _cmd_backends()
+    if args.command in cryptocli.COMMANDS:
+        return cryptocli.run(args)
 
     try:
         return _run_scan(args)
