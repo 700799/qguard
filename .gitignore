@@ -10,3 +10,8 @@ venv/
 quantum-report.*
 qguard.sarif
 *.cbom.json
+qguard-output/
+*.executed.ipynb
+notebooks/*.html
+.ipynb_checkpoints/
+mutants/

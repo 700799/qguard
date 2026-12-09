@@ -1,0 +1,74 @@
+name: Live site notebook
+
+# Executes notebooks/live_site_scan.ipynb against real sites and attaches the
+# rendered result. Run it from the Actions tab (works from a phone): leave the
+# inputs empty to use the lists inside the notebook, or type your own.
+on:
+  workflow_dispatch:
+    inputs:
+      sites:
+        description: "Comma-separated sites, e.g. example.com,shop.example.com:8443 (empty = the notebook's list)"
+        required: false
+        default: ""
+      ssh_hosts:
+        description: "Comma-separated SSH hosts (empty = the notebook's list, 'none' = skip SSH)"
+        required: false
+        default: ""
+  pull_request:
+    paths:
+      - "notebooks/**"
+      - ".github/workflows/notebook.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install ".[notebook]"
+      - name: Execute the notebook
+        working-directory: notebooks
+        env:
+          SITES_INPUT: ${{ inputs.sites }}
+          SSH_INPUT: ${{ inputs.ssh_hosts }}
+        run: |
+          if [ -n "$SITES_INPUT" ]; then export QGUARD_SITES="$SITES_INPUT"; fi
+          if [ "$SSH_INPUT" = "none" ]; then export QGUARD_SSH_HOSTS=""
+          elif [ -n "$SSH_INPUT" ]; then export QGUARD_SSH_HOSTS="$SSH_INPUT"; fi
+          jupyter nbconvert --to notebook --execute \
+            --ExecutePreprocessor.timeout=900 \
+            --output live_site_scan.executed.ipynb live_site_scan.ipynb
+          jupyter nbconvert --to html --output live_site_scan.html live_site_scan.executed.ipynb
+      - name: Report
+        if: always()
+        run: |
+          if [ -f notebooks/qguard-output/summary.md ]; then
+            cat notebooks/qguard-output/summary.md | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The notebook did not get far enough to write a summary." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Live smoke test of the network commands
+        if: always()
+        run: |
+          # Real endpoints, so these exercise what unit tests can only simulate.
+          # Findings do not fail the step; a crash or usage error (exit 2) does.
+          set -x
+          qguard dns cloudflare.com ietf.org github.com --resolver 1.1.1.1 --resolver 8.8.8.8 --no-config
+          qguard web smtp.gmail.com:587 --starttls smtp --no-config
+          qguard domain example.com --no-mail --no-config
+          qguard web microsoft.com amazon.com github.com --no-config
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-site-scan
+          path: |
+            notebooks/live_site_scan.executed.ipynb
+            notebooks/live_site_scan.html
+            notebooks/qguard-output/
+          if-no-files-found: warn

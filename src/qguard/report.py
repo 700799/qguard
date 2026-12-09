@@ -11,6 +11,7 @@ from typing import Any
 
 from . import __version__
 from .algorithms import REF_CNSA2, REF_FIPS203, REF_FIPS204, REF_FIPS205, REF_IR8547, by_name
+from .compliance import to_compliance
 from .models import Finding, ScanResult, Severity, Status, Usage
 
 TOOL = "qguard"
@@ -533,7 +534,7 @@ def to_cbom(result: ScanResult) -> str:
 
 
 FORMATS = {"text": None, "md": to_markdown, "html": to_html, "json": to_json,
-           "sarif": to_sarif, "cbom": to_cbom}
+           "sarif": to_sarif, "cbom": to_cbom, "compliance": to_compliance}
 
 
 def render(result: ScanResult, fmt: str, **text_options) -> str:

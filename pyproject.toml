@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "qguard"
-version = "0.1.0"
+version = "0.2.0"
 description = "Quantum-safe scanner and wrappers: audit code, servers, TLS/SSH endpoints, keys, certificates and software signatures for post-quantum readiness, and migrate with ML-KEM / ML-DSA / liboqs wrappers."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -32,17 +32,41 @@ classifiers = [
 ]
 # cryptography >= 48 ships ML-KEM and ML-DSA; it powers certificate parsing and
 # the default wrapper backend.
-dependencies = ["cryptography>=48"]
+dependencies = [
+  "cryptography>=48",
+  "tomli>=1.1; python_version < '3.11'",
+]
 
 [project.optional-dependencies]
 # Open Quantum Safe backend: every algorithm liboqs enables (HQC, Falcon,
 # SLH-DSA, FrodoKEM, Classic McEliece, ...). liboqs itself is built on first
 # import if it is not already installed (needs git, cmake and a C compiler).
 oqs = ["liboqs-python>=0.14"]
-dev = ["pytest>=8", "build", "ruff"]
+dev = ["pytest>=8", "build", "ruff", "pyyaml"]
+# MCP server for AI agents (qguard-mcp).
+mcp = ["mcp>=1.0; python_version >= '3.10'"]
+# Live AWS inventory (qguard cloud aws).
+aws = ["boto3>=1.28"]
+# Parse-tree comment detection for JavaScript, Go and Java.
+ast = [
+  "tree-sitter>=0.23",
+  "tree-sitter-javascript>=0.23",
+  "tree-sitter-go>=0.23",
+  "tree-sitter-java>=0.23",
+]
+# Everything notebooks/live_site_scan.ipynb needs, including the tools to execute it.
+notebook = [
+  "bts-pivot[jupyter,plot]>=0.21",
+  "pandas>=1.5",
+  "matplotlib>=3.5",
+  "jinja2",
+  "nbconvert>=7",
+  "ipykernel>=6",
+]
 
 [project.scripts]
 qguard = "qguard.cli:main"
+qguard-mcp = "qguard.mcp_server:main"
 
 [project.urls]
 Homepage = "https://github.com/700799/qguard"
@@ -52,11 +76,31 @@ Issues = "https://github.com/700799/qguard/issues"
 packages = ["src/qguard"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml"]
+include = ["src", "tests", "notebooks", "README.md", "LICENSE", "pyproject.toml",
+           "action.yml", ".pre-commit-hooks.yaml", ".github"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+# Mutation testing (optional, slow): `pip install mutmut && mutmut run`, then `mutmut results`.
+# Scoped to the decision logic, where a surviving mutant means a test would miss a real bug.
+[tool.mutmut]
+source_paths = ["src/qguard"]
+only_mutate = [
+  "src/qguard/algorithms.py",
+  "src/qguard/baseline.py",
+  "src/qguard/compliance.py",
+  "src/qguard/report.py",
+  "src/qguard/fix.py",
+]
+pytest_add_cli_args_test_selection = [
+  "tests/test_config_baseline_compliance.py",
+  "tests/test_report_cli.py",
+  "tests/test_fix_and_integrations.py",
+  "tests/test_source.py",
+]
+also_copy = ["tests", "notebooks", ".pre-commit-hooks.yaml", "action.yml", ".github", "README.md"]
 
 [tool.ruff]
 line-length = 100

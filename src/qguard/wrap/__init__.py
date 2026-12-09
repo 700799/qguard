@@ -36,7 +36,7 @@ from .backends import BackendUnavailable, available_backends, select_backend
 __all__ = [
     "KEM", "Signature", "HybridKEM", "HybridSignature", "KeyPair", "Encapsulation",
     "seal", "open_sealed", "pq_ssl_context", "available_backends", "BackendUnavailable",
-    "DecryptionError",
+    "DecryptionError", "algorithm_kind", "scheme_for",
 ]
 
 
@@ -107,6 +107,39 @@ class Signature:
     def verify(self, public_key: bytes, message: bytes, signature: bytes) -> bool:
         return self._backend.sig_verify(self.algorithm, bytes(public_key), bytes(message),
                                         bytes(signature))
+
+
+def algorithm_kind(algorithm: str, backend: str = "auto") -> str:
+    """``"kem"`` or ``"sig"`` for an algorithm name (including the hybrids)."""
+    from .backends import PycaBackend, get_backend
+
+    if algorithm == "X-Wing":
+        return "kem"
+    if algorithm.startswith("Ed25519+"):
+        return "sig"
+    if algorithm in PycaBackend._KEMS:
+        return "kem"
+    if algorithm in PycaBackend._SIGS:
+        return "sig"
+    if backend == "pyca":
+        raise BackendUnavailable(f"pyca backend has no {algorithm}")
+    oqs = get_backend("oqs")
+    if algorithm in oqs.kem_algorithms():
+        return "kem"
+    if algorithm in oqs.sig_algorithms():
+        return "sig"
+    raise BackendUnavailable(f"unknown algorithm {algorithm!r}")
+
+
+def scheme_for(algorithm: str, backend: str = "auto"):
+    """The wrapper object for an algorithm name: KEM, Signature, HybridKEM or HybridSignature."""
+    if algorithm == "X-Wing":
+        return HybridKEM(backend)
+    if algorithm.startswith("Ed25519+"):
+        return HybridSignature(algorithm.split("+", 1)[1], backend)
+    if algorithm_kind(algorithm, backend) == "kem":
+        return KEM(algorithm, backend)
+    return Signature(algorithm, backend)
 
 
 # --------------------------------------------------------------------------- #

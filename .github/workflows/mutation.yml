@@ -1,0 +1,53 @@
+name: Mutation testing
+
+# Optional and slow. Run it from the Actions tab after changing the decision
+# logic (algorithm ratings, score, baseline, compliance, fixes). It never gates
+# a merge: surviving mutants are listed in the run summary for a human to judge.
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "Mutant name filter, e.g. qguard.baseline* (empty = everything configured)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  mutmut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[dev]" mutmut
+      - name: Run mutmut
+        env:
+          MUTANT_FILTER: ${{ inputs.filter }}
+        run: |
+          set -f
+          # shellcheck disable=SC2086
+          mutmut run $MUTANT_FILTER || true
+      - name: Summarise
+        if: always()
+        run: |
+          mutmut results --all true > all.txt 2>/dev/null || true
+          killed=$(grep -c ': killed' all.txt || true)
+          survived=$(grep -c ': survived' all.txt || true)
+          {
+            echo "## Mutation testing"
+            echo ""
+            echo "| Killed | Survived |"
+            echo "|---|---|"
+            echo "| $killed | $survived |"
+            echo ""
+            echo "<details><summary>Surviving mutants</summary>"
+            echo ""
+            echo '```'
+            grep ': survived' all.txt | head -500 || true
+            echo '```'
+            echo "</details>"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -12,6 +12,7 @@ Only probe hosts you are authorised to test.
 from __future__ import annotations
 
 import os
+import re
 import socket
 import ssl
 import struct
@@ -59,8 +60,14 @@ def _is_ip(host: str) -> bool:
     return False
 
 
-def build_client_hello(host: str, group: int) -> bytes:
-    """TLS 1.3 ClientHello offering a single named group and no key share."""
+def build_client_hello(host: str, group: int, key_share: Optional[bytes] = None,
+                       fallback_groups: tuple = ()) -> bytes:
+    """TLS 1.3 ClientHello for a probe.
+
+    By default it offers the single named ``group`` with an empty key share.
+    With ``key_share`` it carries a real share for ``group`` and may list
+    ``fallback_groups`` the server can ask to retry with.
+    """
     def ext(etype: int, body: bytes) -> bytes:
         return struct.pack(">HH", etype, len(body)) + body
 
@@ -69,11 +76,16 @@ def build_client_hello(host: str, group: int) -> bytes:
         name = host.encode("idna")
         sni = b"\x00" + struct.pack(">H", len(name)) + name
         exts += ext(0, struct.pack(">H", len(sni)) + sni)
-    exts += ext(10, struct.pack(">HH", 2, group))
+    groups = b"".join(struct.pack(">H", g) for g in (group, *fallback_groups))
+    exts += ext(10, struct.pack(">H", len(groups)) + groups)
     sigs = b"".join(struct.pack(">H", s) for s in _SIG_ALGS)
     exts += ext(13, struct.pack(">H", len(sigs)) + sigs)
     exts += ext(43, b"\x02\x03\x04")
-    exts += ext(51, b"\x00\x00")
+    if key_share is None:
+        exts += ext(51, b"\x00\x00")
+    else:
+        entry = struct.pack(">HH", group, len(key_share)) + key_share
+        exts += ext(51, struct.pack(">H", len(entry)) + entry)
 
     body = (b"\x03\x03" + os.urandom(32) + b"\x20" + os.urandom(32)
             + b"\x00\x06\x13\x01\x13\x02\x13\x03" + b"\x01\x00"
@@ -139,22 +151,152 @@ def _recv_record(sock: socket.socket) -> bytes:
     return buf
 
 
+class StartTLSError(ConnectionError):
+    """The server did not offer, or refused, the STARTTLS upgrade."""
+
+
+def _read_line(sock: socket.socket, limit: int = 4096) -> str:
+    buf = b""
+    while not buf.endswith(b"\n") and len(buf) < limit:
+        ch = sock.recv(1)
+        if not ch:
+            break
+        buf += ch
+    return buf.decode("ascii", "replace").rstrip("\r\n")
+
+
+def _smtp_reply(sock: socket.socket) -> tuple[str, list[str]]:
+    """Read one (possibly multi-line) SMTP/FTP reply: (code, lines)."""
+    lines = []
+    for _ in range(64):
+        line = _read_line(sock)
+        if not line:
+            break
+        lines.append(line)
+        if len(line) < 4 or line[3] != "-":
+            break
+    return (lines[-1][:3] if lines else ""), lines
+
+
+def _starttls_smtp(sock: socket.socket) -> None:
+    code, _ = _smtp_reply(sock)
+    if code != "220":
+        raise StartTLSError(f"SMTP greeting was {code or 'empty'}")
+    sock.sendall(b"EHLO qguard.invalid\r\n")
+    code, lines = _smtp_reply(sock)
+    if code != "250" or not any("STARTTLS" in line.upper() for line in lines):
+        raise StartTLSError("SMTP server does not advertise STARTTLS")
+    sock.sendall(b"STARTTLS\r\n")
+    code, _ = _smtp_reply(sock)
+    if code != "220":
+        raise StartTLSError(f"SMTP server refused STARTTLS ({code})")
+
+
+def _starttls_imap(sock: socket.socket) -> None:
+    if not _read_line(sock).upper().startswith("* OK"):
+        raise StartTLSError("unexpected IMAP greeting")
+    sock.sendall(b"a1 STARTTLS\r\n")
+    for _ in range(16):
+        line = _read_line(sock)
+        if line.lower().startswith("a1 "):
+            if line.upper().startswith("A1 OK"):
+                return
+            break
+    raise StartTLSError("IMAP server refused STARTTLS")
+
+
+def _starttls_pop3(sock: socket.socket) -> None:
+    if not _read_line(sock).startswith("+OK"):
+        raise StartTLSError("unexpected POP3 greeting")
+    sock.sendall(b"STLS\r\n")
+    if not _read_line(sock).startswith("+OK"):
+        raise StartTLSError("POP3 server refused STLS")
+
+
+def _starttls_ftp(sock: socket.socket) -> None:
+    code, _ = _smtp_reply(sock)
+    if code != "220":
+        raise StartTLSError(f"FTP greeting was {code or 'empty'}")
+    sock.sendall(b"AUTH TLS\r\n")
+    code, _ = _smtp_reply(sock)
+    if code != "234":
+        raise StartTLSError(f"FTP server refused AUTH TLS ({code})")
+
+
+def _starttls_postgres(sock: socket.socket) -> None:
+    sock.sendall(struct.pack(">II", 8, 80877103))  # SSLRequest
+    if sock.recv(1) != b"S":
+        raise StartTLSError("PostgreSQL server does not accept TLS")
+
+
+# scheme -> (default port, upgrade function)
+STARTTLS = {
+    "smtp": (25, _starttls_smtp),
+    "submission": (587, _starttls_smtp),
+    "imap": (143, _starttls_imap),
+    "pop3": (110, _starttls_pop3),
+    "ftp": (21, _starttls_ftp),
+    "postgres": (5432, _starttls_postgres),
+    "postgresql": (5432, _starttls_postgres),
+}
+
+
+def _connect(host: str, port: int, timeout: float, starttls: Optional[str]) -> socket.socket:
+    sock = socket.create_connection((host, port), timeout=timeout)
+    if starttls:
+        try:
+            STARTTLS[starttls][1](sock)
+        except BaseException:
+            sock.close()
+            raise
+    return sock
+
+
 def probe_tls_group(host: str, port: int, group: int, timeout: float = 8.0,
-                    sni: Optional[str] = None) -> tuple[str, Optional[int]]:
+                    sni: Optional[str] = None, starttls: Optional[str] = None,
+                    ) -> tuple[str, Optional[int]]:
     """Ask one server whether it supports one TLS 1.3 key-exchange group."""
-    with socket.create_connection((host, port), timeout=timeout) as sock:
+    with _connect(host, port, timeout, starttls) as sock:
         sock.sendall(build_client_hello(sni or host, group))
         return parse_server_reply(_recv_record(sock))
 
 
-def _fetch_chain(host: str, port: int, timeout: float) -> tuple[list, dict]:
+def x25519mlkem768_share() -> bytes:
+    """A fresh, valid X25519MLKEM768 client key share (ML-KEM-768 key || X25519 key)."""
+    from cryptography.hazmat.primitives.asymmetric import x25519
+
+    from ..wrap import KEM
+
+    mlkem_public = KEM("ML-KEM-768").keygen().public
+    x_public = x25519.X25519PrivateKey.generate().public_key().public_bytes_raw()
+    return mlkem_public + x_public
+
+
+def probe_pq_with_key_share(host: str, port: int, timeout: float = 8.0,
+                            sni: Optional[str] = None, starttls: Optional[str] = None,
+                            ) -> tuple[str, Optional[int]]:
+    """Offer X25519MLKEM768 the way a browser does: with a real key share.
+
+    Some servers never send a HelloRetryRequest *for* a post-quantum group and
+    only use it when the client already supplied the share. The reply names
+    the group the server chose: X25519MLKEM768, or X25519 via a retry request.
+    """
+    hello = build_client_hello(sni or host, 0x11EC, key_share=x25519mlkem768_share(),
+                               fallback_groups=(CONTROL_GROUP,))
+    with _connect(host, port, timeout, starttls) as sock:
+        sock.sendall(hello)
+        return parse_server_reply(_recv_record(sock))
+
+
+def _fetch_chain(host: str, port: int, timeout: float,
+                 starttls: Optional[str] = None) -> tuple[list, dict]:
     """Complete a normal handshake to collect certificates and session details."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE  # we are inspecting, not trusting
     info: dict = {}
     certs: list = []
-    with socket.create_connection((host, port), timeout=timeout) as raw:
+    with _connect(host, port, timeout, starttls) as raw:
         with ctx.wrap_socket(raw, server_hostname=None if _is_ip(host) else host) as tls:
             info["version"] = tls.version()
             cipher = tls.cipher()
@@ -188,34 +330,73 @@ def _fetch_chain(host: str, port: int, timeout: float) -> tuple[list, dict]:
     return certs, info
 
 
-def scan_tls(target: str, timeout: float = 8.0) -> tuple[list[Finding], list[str]]:
-    """Probe a TLS endpoint. Returns (findings, errors)."""
+def split_starttls(target: str) -> tuple[Optional[str], str, int]:
+    """(starttls scheme or None, host, port) for a TLS target such as ``smtp://mx:25``."""
+    scheme = target.split("://", 1)[0].lower() if "://" in target else ""
+    if scheme in STARTTLS:
+        host, port = parse_endpoint(target, STARTTLS[scheme][0])
+        return scheme, host, port
     host, port = parse_endpoint(target, 443)
-    label = f"{host}:{port}"
+    return None, host, port
+
+
+def scan_tls(target: str, timeout: float = 8.0,
+             starttls: Optional[str] = None) -> tuple[list[Finding], list[str]]:
+    """Probe a TLS endpoint, directly or after a STARTTLS upgrade.
+
+    ``target`` may carry the upgrade protocol as its scheme (``smtp://``,
+    ``imap://``, ``pop3://``, ``ftp://``, ``postgres://``), or pass ``starttls``.
+    Returns (findings, errors).
+    """
+    scheme, host, port = split_starttls(target)
+    if starttls:
+        if starttls not in STARTTLS:
+            raise ValueError(f"unknown STARTTLS protocol {starttls!r}; "
+                             f"choose from {', '.join(sorted(STARTTLS))}")
+        if scheme is None and not re.search(r":\d+$", target.split("://")[-1].split("/")[0]):
+            port = STARTTLS[starttls][0]
+        scheme = starttls
+    label = f"{scheme}://{host}:{port}" if scheme else f"{host}:{port}"
     findings: list[Finding] = []
     errors: list[str] = []
 
     try:
-        control, _ = probe_tls_group(host, port, CONTROL_GROUP, timeout)
+        control, _ = probe_tls_group(host, port, CONTROL_GROUP, timeout, starttls=scheme)
     except OSError as exc:
         return [], [f"{label}: {exc}"]
 
     supported: list[str] = []
-    draft_only = False
     if control == "supported":
         for code in PROBE_GROUPS:
             try:
-                verdict, group = probe_tls_group(host, port, code, timeout)
+                verdict, group = probe_tls_group(host, port, code, timeout, starttls=scheme)
             except OSError as exc:
                 errors.append(f"{label}: probe for {TLS_GROUPS[code][0]} failed: {exc}")
                 continue
             if verdict == "supported" and group == code:
                 supported.append(TLS_GROUPS[code][0])
-        draft_only = supported == [TLS_GROUPS[0x6399][0]]
+
+    # Second opinion with a real key share, as a browser would send it. It settles
+    # servers that ignore the empty-share probe or never retry *to* a hybrid group.
+    if control != "no-tls13" and TLS_GROUPS[0x11EC][0] not in supported:
+        try:
+            verdict, group = probe_pq_with_key_share(host, port, timeout, starttls=scheme)
+        except OSError as exc:
+            verdict, group = "unknown", None
+            if control != "supported":
+                errors.append(f"{label}: key-share probe failed: {exc}")
+        if verdict == "supported" and group == 0x11EC:
+            supported.insert(0, TLS_GROUPS[0x11EC][0])
+            control = "supported"
+        elif verdict == "supported" and group == CONTROL_GROUP:
+            control = "supported"  # TLS 1.3 confirmed; the server chose classical X25519
+        elif verdict == "no-tls13" and control != "supported":
+            control = "no-tls13"
+    draft_only = supported == [TLS_GROUPS[0x6399][0]]
 
     certs, info = [], {}
     try:
-        certs, info = _fetch_chain(host, port, timeout)
+        certs, info = _fetch_chain(host, port, timeout, scheme)
     except (OSError, ssl.SSLError) as exc:
         errors.append(f"{label}: handshake failed: {exc}")
     meta = {"tls_version": info.get("version", ""), "cipher": info.get("cipher", ""),

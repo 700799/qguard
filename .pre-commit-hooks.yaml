@@ -1,0 +1,14 @@
+- id: qguard
+  name: qguard (quantum-safe scan)
+  description: Fail the commit when changed files introduce quantum-vulnerable key exchange or encryption, or cryptography that is broken today.
+  entry: qguard scan --fail-on high
+  language: python
+  types: [file]
+  require_serial: true
+- id: qguard-fix-check
+  name: qguard fix --check (server configs)
+  description: Fail the commit when a server config file could have post-quantum settings but does not.
+  entry: qguard fix --check
+  language: python
+  files: '(nginx|apache2?|httpd|haproxy|sshd_config|Caddyfile|\.conf$|\.cnf$|\.cfg$)'
+  require_serial: true
