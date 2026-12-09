@@ -14,6 +14,7 @@ from .config import ConfigError, load_config
 from .models import ScanResult, Severity
 from .report import FORMATS, render
 from .scanner import ScanOptions, scan
+from .scanners.net import STARTTLS
 
 _EXT_FORMAT = {".md": "md", ".html": "html", ".htm": "html", ".json": "json",
                ".sarif": "sarif", ".txt": "text"}
@@ -22,6 +23,9 @@ EPILOG = """\
 targets for `qguard scan`:
   PATH                    source, configs, manifests, keys, certificates, signatures
   https://host[:port]     live TLS probe (also: tls://host:port, or a bare hostname)
+  smtp://host  imap://host  pop3://host  ftp://host  postgres://host   TLS after STARTTLS
+  dns://example.com       DNSSEC algorithms
+  domain://example.com    DNSSEC + web hosts + mail servers
   ssh://host[:port]       live SSH probe
   local:                  audit this machine's TLS / SSH / VPN setup
   jwt:<token>             inspect a JSON Web Token
@@ -76,6 +80,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("web", help="probe TLS endpoints for post-quantum key exchange")
     p.add_argument("targets", nargs="+", metavar="HOST[:PORT]")
+    p.add_argument("--starttls", choices=sorted(STARTTLS), metavar="PROTO",
+                   help="upgrade with STARTTLS first: " + ", ".join(sorted(STARTTLS)))
+    _add_output(p)
+
+    p = sub.add_parser("dns", help="check a zone's DNSSEC algorithms")
+    p.add_argument("targets", nargs="+", metavar="DOMAIN")
+    p.add_argument("--resolver", action="append", metavar="IP", help="DNS server to ask (repeatable)")
+    _add_output(p)
+
+    p = sub.add_parser("domain", help="scan a whole domain: DNSSEC, web hosts, mail servers")
+    p.add_argument("targets", nargs="+", metavar="DOMAIN")
+    p.add_argument("--subdomains", action="store_true",
+                   help="also probe hosts found in certificate-transparency logs (crt.sh)")
+    p.add_argument("--max-hosts", type=int, default=20, help="most hosts to probe per domain")
+    p.add_argument("--no-mail", action="store_true", help="skip the MX / SMTP STARTTLS probes")
+    p.add_argument("--resolver", action="append", metavar="IP", help="DNS server to ask (repeatable)")
     _add_output(p)
 
     p = sub.add_parser("ssh", help="probe SSH servers' key exchange and host keys")
@@ -229,7 +249,17 @@ def _run_scan(args: argparse.Namespace) -> int:
     if args.command == "scan":
         targets = args.targets
     elif args.command == "web":
+        options.starttls = args.starttls
         targets = [t if "://" in t else f"tls://{t}" for t in args.targets]
+    elif args.command == "dns":
+        options.resolvers = args.resolver
+        targets = [t if t.startswith("dns://") else f"dns://{t}" for t in args.targets]
+    elif args.command == "domain":
+        options.resolvers = args.resolver
+        options.subdomains = args.subdomains
+        options.max_hosts = args.max_hosts
+        options.mail = not args.no_mail
+        targets = [t if t.startswith("domain://") else f"domain://{t}" for t in args.targets]
     elif args.command == "ssh":
         targets = [t if t.startswith("ssh://") else f"ssh://{t}" for t in args.targets]
     elif args.command == "host":

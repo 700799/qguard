@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 from .models import Finding, ScanResult
-from .scanners import artifacts, config, deps, host, net, patterns, python_ast
+from .scanners import artifacts, config, deps, dns, host, net, patterns, python_ast
 
 DEFAULT_EXCLUDES = {
     ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", "dist", "build",
@@ -39,6 +39,11 @@ class ScanOptions:
     timeout: float = 8.0  # network probes
     host_root: str = "/"  # root for `local:` audits
     check_tools: bool = True  # run `openssl version` etc. in `local:` audits
+    starttls: Optional[str] = None  # upgrade protocol for TLS probes (smtp, imap, ...)
+    resolvers: Optional[list] = None  # DNS servers; default: the system resolvers
+    subdomains: bool = False  # `domain://` scans: add hosts from certificate-transparency logs
+    max_hosts: int = 20  # cap on hosts probed per domain
+    mail: bool = True  # `domain://` scans: probe the MX hosts over SMTP STARTTLS
 
 
 def _display(path: str) -> str:
@@ -173,11 +178,65 @@ def audit_host(result: ScanResult, options: Optional[ScanOptions] = None) -> Non
         result.extend(host.tool_findings())
 
 
+def scan_domain(domain: str, result: ScanResult, options: Optional[ScanOptions] = None) -> None:
+    """Everything reachable for one domain: DNSSEC, web hosts, and mail servers.
+
+    Probes the apex and ``www``, optionally every host found in certificate
+    transparency logs (``options.subdomains``), and the top MX hosts over SMTP
+    STARTTLS (``options.mail``).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    options = options or ScanOptions()
+    domain = domain.split("://", 1)[-1].strip("/").lower().rstrip(".")
+    if not dns.valid_hostname(domain):
+        result.errors.append(f"{domain!r} is not a valid domain name")
+        return
+    kw = {"timeout": options.timeout, "resolvers": options.resolvers}
+    found, errors = dns.scan_dns(domain, **kw)
+    result.extend(found)
+    result.errors.extend(errors)
+
+    hosts = [domain, "www." + domain]
+    if options.subdomains:
+        try:
+            for name in dns.ct_subdomains(domain, timeout=max(options.timeout, 20.0)):
+                if name not in hosts:
+                    hosts.append(name)
+        except dns.DNSError as exc:
+            result.errors.append(f"{domain}: {exc}")
+    hosts = hosts[:max(1, options.max_hosts)]
+    jobs = [(h, None) for h in hosts]
+    if options.mail:
+        try:
+            jobs += [(mx, "smtp") for _pref, mx in dns.lookup_mx(domain, **kw)[:3]]
+        except dns.DNSError as exc:
+            result.errors.append(f"{domain}: MX lookup failed: {exc}")
+
+    def probe(job):
+        name, proto = job
+        try:
+            return job, net.scan_tls(f"{proto}://{name}" if proto else name, options.timeout)
+        except Exception as exc:  # one host must not end the scan
+            return job, ([], [f"{name}: {type(exc).__name__}: {exc}"])
+
+    with ThreadPoolExecutor(max_workers=min(8, len(jobs))) as pool:
+        for (name, proto), (found, errors) in pool.map(probe, jobs):
+            result.extend(found)
+            # Guessed and discovered names often do not exist; only report failures
+            # for the apex and for mail servers the domain itself names.
+            if found or name == domain or proto:
+                result.errors.extend(errors)
+
+
 def scan(targets: Iterable[str], options: Optional[ScanOptions] = None) -> ScanResult:
     """Scan any mix of targets.
 
     * a file or directory path: source, configs, manifests, keys, certificates, signatures
     * ``https://host[:port]`` / ``tls://host:port`` / a bare hostname: live TLS probe
+    * ``smtp://host``, ``imap://``, ``pop3://``, ``ftp://``, ``postgres://``: TLS after STARTTLS
+    * ``dns://example.com``: DNSSEC algorithms
+    * ``domain://example.com``: DNSSEC, web hosts and mail servers of a domain
     * ``ssh://host[:port]``: live SSH probe
     * ``local:``: audit this machine (VPS) in place
     * ``jwt:<token>`` or a bare compact JWT: token analysis
@@ -198,8 +257,15 @@ def scan(targets: Iterable[str], options: Optional[ScanOptions] = None) -> ScanR
             found, errors = net.scan_ssh(target, options.timeout)
             result.extend(found)
             result.errors.extend(errors)
-        elif low.startswith(("https://", "tls://", "http://")):
-            found, errors = net.scan_tls(target, options.timeout)
+        elif low.startswith("dns://"):
+            found, errors = dns.scan_dns(target, options.timeout, options.resolvers)
+            result.extend(found)
+            result.errors.extend(errors)
+        elif low.startswith("domain://"):
+            scan_domain(target, result, options)
+        elif low.startswith(("https://", "tls://", "http://")) \
+                or low.split("://", 1)[0] in net.STARTTLS:
+            found, errors = net.scan_tls(target, options.timeout, options.starttls)
             result.extend(found)
             result.errors.extend(errors)
         elif os.path.exists(target):
