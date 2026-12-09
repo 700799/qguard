@@ -9,7 +9,7 @@ readiness, then migrate with the wrappers in :mod:`qguard.wrap`.
     print(to_markdown(result))
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .models import Finding, ScanResult, Severity, Status, Usage  # noqa: E402
 from .report import (  # noqa: E402

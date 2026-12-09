@@ -52,7 +52,7 @@ def _has_pq(groups: list[str]) -> bool:
 
 
 def _is_draft(group: str) -> bool:
-    return classify_tls_group(group) == "X25519KYBER768"
+    return classify_tls_group(group) == "X25519KYBER768"  # qguard: ignore
 
 
 # (regex with groups: prefix, value, suffix), separator, PQ group spelling, label

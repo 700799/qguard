@@ -14,3 +14,4 @@ qguard-output/
 *.executed.ipynb
 notebooks/*.html
 .ipynb_checkpoints/
+mutants/

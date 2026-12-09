@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "qguard"
-version = "0.1.0"
+version = "0.2.0"
 description = "Quantum-safe scanner and wrappers: audit code, servers, TLS/SSH endpoints, keys, certificates and software signatures for post-quantum readiness, and migrate with ML-KEM / ML-DSA / liboqs wrappers."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -76,11 +76,31 @@ Issues = "https://github.com/700799/qguard/issues"
 packages = ["src/qguard"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml"]
+include = ["src", "tests", "notebooks", "README.md", "LICENSE", "pyproject.toml",
+           "action.yml", ".pre-commit-hooks.yaml", ".github"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+# Mutation testing (optional, slow): `pip install mutmut && mutmut run`, then `mutmut results`.
+# Scoped to the decision logic, where a surviving mutant means a test would miss a real bug.
+[tool.mutmut]
+source_paths = ["src/qguard"]
+only_mutate = [
+  "src/qguard/algorithms.py",
+  "src/qguard/baseline.py",
+  "src/qguard/compliance.py",
+  "src/qguard/report.py",
+  "src/qguard/fix.py",
+]
+pytest_add_cli_args_test_selection = [
+  "tests/test_config_baseline_compliance.py",
+  "tests/test_report_cli.py",
+  "tests/test_fix_and_integrations.py",
+  "tests/test_source.py",
+]
+also_copy = ["tests", "notebooks", ".pre-commit-hooks.yaml", "action.yml", ".github", "README.md"]
 
 [tool.ruff]
 line-length = 100

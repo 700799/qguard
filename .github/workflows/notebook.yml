@@ -53,6 +53,16 @@ jobs:
           else
             echo "The notebook did not get far enough to write a summary." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Live smoke test of the network commands
+        if: always()
+        run: |
+          # Real endpoints, so these exercise what unit tests can only simulate.
+          # Findings do not fail the step; a crash or usage error (exit 2) does.
+          set -x
+          qguard dns cloudflare.com ietf.org github.com --resolver 1.1.1.1 --resolver 8.8.8.8 --no-config
+          qguard web smtp.gmail.com:587 --starttls smtp --no-config
+          qguard domain example.com --no-mail --no-config
+          qguard web microsoft.com amazon.com github.com --no-config
       - uses: actions/upload-artifact@v4
         if: always()
         with:
