@@ -32,7 +32,10 @@ classifiers = [
 ]
 # cryptography >= 48 ships ML-KEM and ML-DSA; it powers certificate parsing and
 # the default wrapper backend.
-dependencies = ["cryptography>=48"]
+dependencies = [
+  "cryptography>=48",
+  "tomli>=1.1; python_version < '3.11'",
+]
 
 [project.optional-dependencies]
 # Open Quantum Safe backend: every algorithm liboqs enables (HQC, Falcon,

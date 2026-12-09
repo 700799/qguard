@@ -9,6 +9,8 @@ from typing import Optional, Sequence
 
 from . import __version__
 from .algorithms import REGISTRY, lookup
+from .baseline import BaselineError, compare, load_baseline, save_baseline
+from .config import ConfigError, load_config
 from .models import ScanResult, Severity
 from .report import FORMATS, render
 from .scanner import ScanOptions, scan
@@ -42,13 +44,21 @@ def _add_output(p: argparse.ArgumentParser) -> None:
     p.add_argument("--fail-on", choices=[s.value for s in Severity], metavar="SEVERITY",
                    help="exit 1 if any finding is at least this severe "
                         "(critical, high, medium, low, info)")
-    p.add_argument("--min-severity", choices=[s.value for s in Severity], default="info",
+    p.add_argument("--min-severity", choices=[s.value for s in Severity], default=None,
                    metavar="SEVERITY", help="hide findings below this severity")
-    p.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+    p.add_argument("--exclude", action="append", default=None, metavar="GLOB",
                    help="skip matching paths (repeatable; .qguardignore is also read)")
-    p.add_argument("--include-docs", action="store_true",
+    p.add_argument("--include-docs", action="store_true", default=None,
                    help="also scan .md / .rst / .txt files")
-    p.add_argument("--timeout", type=float, default=8.0, help="network timeout in seconds")
+    p.add_argument("--timeout", type=float, default=None,
+                   help="network timeout in seconds (default: 8)")
+    p.add_argument("--baseline", metavar="FILE",
+                   help="report and fail only on findings that are not in this baseline")
+    p.add_argument("--write-baseline", metavar="FILE",
+                   help="record the current findings as the accepted baseline and exit")
+    p.add_argument("--config", metavar="FILE",
+                   help="configuration file (default: nearest .qguard.toml or pyproject.toml)")
+    p.add_argument("--no-config", action="store_true", help="ignore configuration files")
     p.add_argument("-v", "--verbose", action="store_true", help="show inventory findings")
     p.add_argument("--no-color", action="store_true", help="disable coloured output")
 
@@ -61,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     p = sub.add_parser("scan", help="scan paths, URLs, hosts or tokens (default: .)")
-    p.add_argument("targets", nargs="*", default=["."])
+    p.add_argument("targets", nargs="*", default=None)
     _add_output(p)
 
     p = sub.add_parser("web", help="probe TLS endpoints for post-quantum key exchange")
@@ -97,8 +107,20 @@ def _emit(result: ScanResult, args: argparse.Namespace) -> int:
         name = args.output.lower()
         fmt = "cbom" if name.endswith((".cbom.json", ".cdx.json")) else \
             _EXT_FORMAT.get(os.path.splitext(name)[1])
-    fmt = fmt or "text"
-    minimum = Severity(args.min_severity)
+    fmt = fmt or args.config_values.get("format") or "text"
+    minimum = Severity(args.min_severity or "info")
+
+    if args.write_baseline:
+        base = save_baseline(result, args.write_baseline)
+        print(f"Wrote baseline with {sum(base.counts.values())} finding(s) "
+              f"(score {base.score}) to {args.write_baseline}", file=sys.stderr)
+        return 0
+    if args.baseline:
+        diff = compare(result, load_baseline(args.baseline))
+        result.findings = diff.new
+        note = f"Baseline {args.baseline}: {diff.summary()}"
+        result.errors.insert(0, note)
+        print(note, file=sys.stderr)
     if minimum > Severity.INFO and fmt != "text":
         result.findings = result.filtered(minimum)
 
@@ -167,7 +189,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "backends":
         return _cmd_backends()
 
-    options = ScanOptions(exclude=args.exclude, include_docs=args.include_docs,
+    try:
+        return _run_scan(args)
+    except (ConfigError, BaselineError) as exc:
+        print(f"qguard: {exc}", file=sys.stderr)
+        return 2
+
+
+def _apply_config(args: argparse.Namespace) -> None:
+    """Fill unset options from the configuration file; flags given on the command line win."""
+    cfg: dict = {}
+    if not args.no_config:
+        start = "."
+        for target in getattr(args, "targets", None) or []:
+            if os.path.exists(target):
+                start = target
+                break
+        cfg = load_config(start, args.config)
+    args.config_values = cfg
+    for key in ("fail_on", "min_severity", "timeout", "include_docs", "baseline"):
+        if getattr(args, key, None) is None and key in cfg:
+            setattr(args, key, cfg[key])
+    args.exclude = (args.exclude or []) + list(cfg.get("exclude", []))
+    if args.timeout is None:
+        args.timeout = 8.0
+    if args.write_baseline:
+        args.baseline = None  # recording a baseline never filters by an older one
+    if args.command == "scan" and not args.targets:
+        args.targets = list(cfg.get("targets", ["."]))
+
+
+def _run_scan(args: argparse.Namespace) -> int:
+    _apply_config(args)
+    options = ScanOptions(exclude=args.exclude, include_docs=bool(args.include_docs),
                           timeout=args.timeout)
     if args.command == "scan":
         targets = args.targets
