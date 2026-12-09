@@ -77,7 +77,11 @@ def _excluded(rel: str, globs: Iterable[str]) -> bool:
 def iter_files(root: str, options: ScanOptions) -> Iterable[str]:
     globs = list(options.exclude) + _read_ignore_file(root)
     if os.path.isfile(root):
-        yield root
+        # A file named on the command line (or by pre-commit) is still subject to
+        # --exclude and to the .qguardignore of the directory the scan runs from.
+        rel = _display(root)
+        if not _excluded(rel, globs + _read_ignore_file(".")):
+            yield root
         return
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(

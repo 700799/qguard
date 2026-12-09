@@ -1,0 +1,73 @@
+name: qguard quantum-safe scan
+description: Scan code, configs, keys, certificates and endpoints for quantum-vulnerable cryptography, and upload the results to GitHub code scanning.
+author: 700799
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  targets:
+    description: "Space-separated targets (paths, https://host, ssh://host, dns://domain)."
+    required: false
+    default: "."
+  fail-on:
+    description: "Fail the job at this severity (critical, high, medium, low). Empty never fails."
+    required: false
+    default: ""
+  baseline:
+    description: "Path to a baseline file; only findings not in it are reported and can fail the job."
+    required: false
+    default: ""
+  format:
+    description: "Report format (sarif, md, html, json, cbom, compliance, text)."
+    required: false
+    default: sarif
+  output:
+    description: "Report file to write."
+    required: false
+    default: qguard.sarif
+  upload-sarif:
+    description: "Upload a SARIF report to GitHub code scanning (needs `security-events: write`)."
+    required: false
+    default: "true"
+  version:
+    description: "qguard version specifier for pip, e.g. '==0.2.0'. Empty installs the latest."
+    required: false
+    default: ""
+
+outputs:
+  report:
+    description: "Path of the report file that was written."
+    value: ${{ inputs.output }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.x"
+    - name: Install qguard
+      shell: bash
+      env:
+        QGUARD_VERSION: ${{ inputs.version }}
+      run: python -m pip install --quiet "qguard${QGUARD_VERSION}"
+    - name: Scan
+      shell: bash
+      env:
+        QGUARD_TARGETS: ${{ inputs.targets }}
+        QGUARD_FAIL_ON: ${{ inputs.fail-on }}
+        QGUARD_BASELINE: ${{ inputs.baseline }}
+        QGUARD_FORMAT: ${{ inputs.format }}
+        QGUARD_OUTPUT: ${{ inputs.output }}
+      run: |
+        set -f  # no glob expansion of the targets
+        args=(-f "$QGUARD_FORMAT" -o "$QGUARD_OUTPUT")
+        if [ -n "$QGUARD_FAIL_ON" ]; then args+=(--fail-on "$QGUARD_FAIL_ON"); fi
+        if [ -n "$QGUARD_BASELINE" ]; then args+=(--baseline "$QGUARD_BASELINE"); fi
+        # shellcheck disable=SC2086
+        qguard scan $QGUARD_TARGETS "${args[@]}"
+    - name: Upload to code scanning
+      if: always() && inputs.upload-sarif == 'true' && inputs.format == 'sarif'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.output }}

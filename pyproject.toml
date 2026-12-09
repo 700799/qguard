@@ -42,7 +42,7 @@ dependencies = [
 # SLH-DSA, FrodoKEM, Classic McEliece, ...). liboqs itself is built on first
 # import if it is not already installed (needs git, cmake and a C compiler).
 oqs = ["liboqs-python>=0.14"]
-dev = ["pytest>=8", "build", "ruff"]
+dev = ["pytest>=8", "build", "ruff", "pyyaml"]
 # Everything notebooks/live_site_scan.ipynb needs, including the tools to execute it.
 notebook = [
   "bts-pivot[jupyter,plot]>=0.21",

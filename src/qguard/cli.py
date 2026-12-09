@@ -119,6 +119,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("backends", help="show which post-quantum wrapper backends work here")
     cryptocli.add_parsers(sub)
+
+    p = sub.add_parser("fix", help="propose post-quantum settings for server config files")
+    p.add_argument("paths", nargs="+", metavar="PATH", help="config files or directories")
+    p.add_argument("--write", action="store_true",
+                   help="apply the changes (a .bak copy of each file is kept)")
+    p.add_argument("--no-backup", action="store_true", help="with --write: do not keep .bak files")
+    p.add_argument("--check", action="store_true",
+                   help="exit 1 if any file needs a fix (for CI); changes nothing")
     return parser
 
 
@@ -199,6 +207,49 @@ def _cmd_backends() -> int:
     return 0
 
 
+def _cmd_fix(args: argparse.Namespace) -> int:
+    from .fix import fix_file
+    from .scanner import ScanOptions, iter_files
+    from .scanners.config import is_config
+
+    files: list[str] = []
+    for path in args.paths:
+        if not os.path.exists(path):
+            print(f"qguard: no such file or directory: {path}", file=sys.stderr)
+            return 2
+        if os.path.isfile(path):
+            files.append(path)
+        else:
+            files += [f for f in iter_files(path, ScanOptions()) if is_config(f)]
+    changed = 0
+    for path in files:
+        try:
+            fixes, patch = fix_file(path, write=args.write and not args.check,
+                                    backup=not args.no_backup)
+        except OSError as exc:
+            print(f"qguard: {path}: {exc.strerror or exc}", file=sys.stderr)
+            return 2
+        if not fixes:
+            continue
+        changed += 1
+        sys.stdout.write(patch)
+        for fix in fixes:
+            print(f"# {path}:{fix.line}: {fix.reason}\n#   {fix.requires}")
+    if not changed:
+        print(f"No fixes to propose in {len(files)} config file(s).")
+        return 0
+    if args.check:
+        print(f"\n{changed} file(s) need fixes.", file=sys.stderr)
+        return 1
+    if args.write:
+        print(f"\nUpdated {changed} file(s)."
+              + ("" if args.no_backup else " Originals saved as *.bak.")
+              + "\nTest before reloading: `nginx -t`, `apachectl configtest`, `sshd -t`.")
+    else:
+        print(f"\n{changed} file(s) would change. Re-run with --write to apply.")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -211,6 +262,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmd_backends()
     if args.command in cryptocli.COMMANDS:
         return cryptocli.run(args)
+    if args.command == "fix":
+        return _cmd_fix(args)
 
     try:
         return _run_scan(args)
