@@ -40,6 +40,15 @@ dependencies = ["cryptography>=48"]
 # import if it is not already installed (needs git, cmake and a C compiler).
 oqs = ["liboqs-python>=0.14"]
 dev = ["pytest>=8", "build", "ruff"]
+# Everything notebooks/live_site_scan.ipynb needs, including the tools to execute it.
+notebook = [
+  "bts-pivot[jupyter,plot]>=0.21",
+  "pandas>=1.5",
+  "matplotlib>=3.5",
+  "jinja2",
+  "nbconvert>=7",
+  "ipykernel>=6",
+]
 
 [project.scripts]
 qguard = "qguard.cli:main"

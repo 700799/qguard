@@ -21,6 +21,7 @@ ML-DSA, hybrids and every [Open Quantum Safe](https://openquantumsafe.org/)
 [False positives](#10-silence-false-positives) ·
 [Migrate with the wrappers](#11-migrate-code-with-the-wrappers) ·
 [Python API](#12-use-it-from-python) ·
+[Notebook](#13-scan-a-list-of-sites-in-a-notebook) ·
 [Troubleshooting](#troubleshooting) ·
 [Reference](#reference)
 
@@ -411,6 +412,39 @@ Each finding has `rule_id`, `title`, `severity`, `status`, `algorithm`, `usage`,
 `target`, `line`, `message`, `recommendation` and `metadata`. `to_json`,
 `to_sarif`, `to_cbom` and `analyze(result)` (score, verdict, phases) are
 exported too.
+
+## 13. Scan a list of sites in a notebook
+
+[`notebooks/live_site_scan.ipynb`](notebooks/live_site_scan.ipynb) scans a list
+of sites live and examines the results with
+[bts-pivot](https://pypi.org/project/bts-pivot/).
+[Open it in Colab](https://colab.research.google.com/github/700799/qguard/blob/main/notebooks/live_site_scan.ipynb)
+to run it from a browser or phone.
+
+1. Edit the list in step 2 of the notebook:
+
+   ```python
+   SITES = ["example.com", "shop.example.com:8443", "https://api.example.com"]
+   SSH_HOSTS = ["my-vps.example.com"]        # optional
+   ```
+
+2. Run all cells. You get:
+   - a **scoreboard**: key-exchange verdict (post-quantum, classical, no TLS 1.3),
+     TLS version, leaf certificate, issuer, days to expiry, score and grade per site;
+   - **bts-pivot** tables: findings by site and severity, layer by status,
+     algorithm by usage, post-quantum sites compared with classical ones, and the
+     interactive explorer;
+   - **recommendations** grouped by what the site operator can fix;
+   - **live checks** that fail the run if the results are inconsistent, and warn
+     about unreachable sites or a TLS-inspecting proxy in the path;
+   - files in `qguard-output/`: HTML and Markdown reports, CSVs, JSON, a CBOM, and
+     a `history.csv` so the next run shows what changed.
+
+To run it locally: `pip install "qguard[notebook]"`, then `jupyter lab notebooks/`.
+
+Without any install: **Actions → Live site notebook → Run workflow**, optionally
+typing your own comma-separated sites. The scoreboard appears in the run summary
+and the executed notebook is attached as the `live-site-scan` artifact.
 
 ---
 
