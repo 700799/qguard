@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 from dataclasses import dataclass
 from typing import Callable, Optional, Union
@@ -28,7 +29,162 @@ PHP = (".php",)
 RUBY = (".rb",)
 SWIFT = (".swift",)
 
+C_FAMILY = JS + GO + JVM + C + RUST + CS + PHP + SWIFT
+HASH_COMMENT_EXTS = RUBY + (".sh", ".bash", ".zsh", ".yaml", ".yml", ".toml", ".conf", ".cfg",
+                            ".cnf", ".tf", ".hcl", ".env", ".ini", ".properties", ".service")
+HASH_COMMENT_NAMES = ("dockerfile", "makefile", "jenkinsfile", "vagrantfile", "procfile", "gemfile")
+NESTED_COMMENTS = RUST + SWIFT + (".kt", ".kts", ".scala")
+_RUST_CHAR = re.compile(r"'(\\.[^']*|[^\\'])'")
+
 AlgSpec = Union[str, Callable[[re.Match], Optional[str]]]
+
+
+def _mask_c_family(text: str, ext: str) -> str:
+    """Blank out // and /* */ comments, leaving strings and line structure intact."""
+    out = list(text)
+    n, i = len(text), 0
+    nested = ext in NESTED_COMMENTS
+    hash_comments = ext in PHP
+    backticks = ext in JS or ext in GO or ext in (".kt", ".kts")
+
+    def blank(start: int, end: int) -> None:
+        for k in range(start, min(end, n)):
+            if out[k] not in "\r\n":
+                out[k] = " "
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/" or (hash_comments and ch == "#" and nxt != "["):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            blank(i, end)
+            i = end
+        elif ch == "/" and nxt == "*":
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                elif nested and text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                else:
+                    j += 1
+            blank(i, j)
+            i = j
+        elif ch == '"':
+            if text.startswith('"""', i):  # text block / raw string
+                end = text.find('"""', i + 3)
+                i = n if end < 0 else end + 3
+                continue
+            j = i + 1
+            while j < n and text[j] != '"' and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            i = min(j + 1, n)
+        elif ch == "'":
+            if ext in RUST:  # 'a is a lifetime, 'x' a character
+                m = _RUST_CHAR.match(text, i)
+                i = m.end() if m else i + 1
+                continue
+            j = i + 1
+            while j < n and text[j] != "'" and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            i = min(j + 1, n)
+        elif ch == "`" and backticks:
+            end = text.find("`", i + 1)
+            i = n if end < 0 else end + 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _mask_hash(text: str) -> str:
+    """Blank out ``#`` comments (shell, Ruby, YAML, Dockerfile, config files)."""
+    lines = []
+    for line in text.split("\n"):
+        quote = ""
+        for i, ch in enumerate(line):
+            if quote:
+                if ch == "\\" and quote == '"':
+                    continue
+                if ch == quote and (i == 0 or line[i - 1] != "\\"):
+                    quote = ""
+            elif ch in "'\"":
+                quote = ch
+            elif ch == "#" and (i == 0 or line[i - 1] in " \t;"):
+                keep_cr = "\r" if line.endswith("\r") else ""
+                line = line[:i] + " " * (len(line) - i - len(keep_cr)) + keep_cr
+                break
+        lines.append(line)
+    return "\n".join(lines)
+
+
+_TS_LANGUAGES = {  # extension -> tree-sitter grammar module
+    ".js": "tree_sitter_javascript", ".mjs": "tree_sitter_javascript",
+    ".cjs": "tree_sitter_javascript", ".jsx": "tree_sitter_javascript",
+    ".go": "tree_sitter_go", ".java": "tree_sitter_java",
+}
+_TS_PARSERS: dict = {}
+
+
+def _tree_sitter_parser(ext: str):
+    """A cached tree-sitter parser for ``ext``, or None when the grammar is not installed."""
+    if ext not in _TS_LANGUAGES:
+        return None
+    if ext not in _TS_PARSERS:
+        try:
+            import importlib
+
+            import tree_sitter
+
+            grammar = importlib.import_module(_TS_LANGUAGES[ext])
+            _TS_PARSERS[ext] = tree_sitter.Parser(tree_sitter.Language(grammar.language()))
+        except Exception:  # not installed, or an incompatible grammar version
+            _TS_PARSERS[ext] = None
+    return _TS_PARSERS[ext]
+
+
+def _mask_tree_sitter(text: str, ext: str) -> Optional[str]:
+    """Comment masking from a real parse tree; None if unavailable or the file has syntax errors."""
+    parser = _tree_sitter_parser(ext)
+    if parser is None:
+        return None
+    try:
+        data = text.encode("utf-8")
+        tree = parser.parse(data)
+        if tree.root_node.has_error:
+            return None
+        buf = bytearray(data)
+        stack = [tree.root_node]
+        while stack:
+            node = stack.pop()
+            if "comment" in node.type:
+                for k in range(node.start_byte, node.end_byte):
+                    if buf[k] not in (10, 13):
+                        buf[k] = 32
+            else:
+                stack.extend(node.children)
+        return buf.decode("utf-8", "replace")
+    except Exception:
+        return None
+
+
+def mask_comments(text: str, ext: str, name: str = "", engine: str = "auto") -> str:
+    """``text`` with comments replaced by spaces, so API rules do not match inside them.
+
+    Line numbers are preserved. ``engine`` is ``auto`` (tree-sitter when its
+    grammar is installed and the file parses cleanly, else the built-in lexer),
+    ``lexer`` or ``tree-sitter``. Unknown file types are returned unchanged.
+    """
+    base = name.lower()
+    if ext in C_FAMILY:
+        if engine != "lexer":
+            parsed = _mask_tree_sitter(text, ext)
+            if parsed is not None or engine == "tree-sitter":
+                return parsed if parsed is not None else text
+        return _mask_c_family(text, ext)
+    if ext in HASH_COMMENT_EXTS or base in HASH_COMMENT_NAMES or base.startswith("dockerfile"):
+        return _mask_hash(text)
+    return text
 
 
 @dataclass(frozen=True)
@@ -235,13 +391,20 @@ def scan_patterns(path: str, text: str, ext: str, skip: tuple = ()) -> list[Find
     findings: list[Finding] = []
     seen: set[tuple] = set()
     lines = text.splitlines()
+    # API and command rules look at code only; key material and tokens are worth
+    # reporting even when they sit in a comment.
+    code_lines = mask_comments(text, ext, os.path.basename(path)).splitlines()
+    if len(code_lines) != len(lines):  # never trust a mask that changed the line structure
+        code_lines = lines
     for lineno, line in enumerate(lines, 1):
         if len(line) > 4000:  # minified bundles, data blobs
             line = line[:4000]
+        code = code_lines[lineno - 1][:4000]
         for rule in RULES:
             if rule.id in skip or (rule.exts is not None and ext not in rule.exts):
                 continue
-            for m in rule.regex.finditer(line):
+            code_only = rule.exts is not None or rule.id.startswith("QS-CLI")
+            for m in rule.regex.finditer(code if code_only else line):
                 alg = rule.alg(m) if callable(rule.alg) else rule.alg
                 if not alg or alg == "UNKNOWN":
                     continue

@@ -106,6 +106,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--root", default="/", help="filesystem root to audit (default: /)")
     _add_output(p)
 
+    p = sub.add_parser("cloud", help="inventory cloud TLS policies, keys and certificates")
+    p.add_argument("provider", choices=["aws", "file"],
+                   help="aws = live read-only scan with boto3; file = exported CLI JSON")
+    p.add_argument("targets", nargs="*", metavar="EXPORT.json",
+                   help="for `file`: JSON written by aws / gcloud / az CLI commands")
+    p.add_argument("--region", help="AWS region (default: from your AWS configuration)")
+    p.add_argument("--profile", help="AWS profile name")
+    _add_output(p)
+
     p = sub.add_parser("sig", help="inspect signatures, certificates and keys")
     p.add_argument("targets", nargs="+", metavar="FILE")
     _add_output(p)
@@ -205,6 +214,28 @@ def _cmd_backends() -> int:
             if info.get(key):
                 print(f"  {info[key]}")
     return 0
+
+
+def _cloud(args: argparse.Namespace) -> ScanResult:
+    from .scanners import cloud
+
+    result = ScanResult()
+    if args.provider == "aws":
+        result.targets.append("aws" + (f":{args.region}" if args.region else ""))
+        found, errors = cloud.scan_aws(region=args.region, profile=args.profile)
+        result.extend(found)
+        result.errors.extend(errors)
+    else:
+        if not args.targets:
+            result.errors.append("cloud file: give at least one exported JSON file")
+        for path in args.targets:
+            result.targets.append(path)
+            found, errors = cloud.scan_export(path)
+            result.extend(found)
+            result.errors.extend(errors)
+    result.dedupe()
+    result.sort()
+    return result
 
 
 def _cmd_fix(args: argparse.Namespace) -> int:
@@ -319,6 +350,8 @@ def _run_scan(args: argparse.Namespace) -> int:
         options.host_root = args.root
         options.check_tools = os.path.abspath(args.root) == os.path.abspath(os.sep)
         targets = ["local:"]
+    elif args.command == "cloud":
+        return _emit(_cloud(args), args)
     elif args.command == "jwt":
         targets = [f"jwt:{args.token}"]
     else:  # sig
